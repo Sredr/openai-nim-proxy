@@ -1,6 +1,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const { log } = require('./src/utils/logger');
 const { stats, trackEndpoint, fetchWithRetry, extractApiKey, handleError, registerOutcome, sendError, config } = require('./src/utils/helpers');
 
 const chatRoutes = require('./src/routes/chat');
@@ -96,16 +97,18 @@ let isShuttingDown = false;
 process.on('SIGTERM', () => {
   if (isShuttingDown) return;
   isShuttingDown = true;
-  console.log('SIGTERM отримано, завершую через 28с...');
+  log('info', 'server.shutdown_started', { signal: 'SIGTERM', gracePeriodMs: 28000 });
   setTimeout(() => {
-    console.log('Завершення процесу');
+    log('info', 'server.shutdown_complete');
     process.exit(0);
   }, 28000);
 });
 
 app.listen(PORT, () => {
-  console.log(`✅ Universal Proxy запущено на порту ${PORT}`);
-  console.log(`   streamConnectTimeoutMs = ${config.streamConnectTimeoutMs}`);
-  console.log(`   keepaliveIntervalMs    = ${config.keepaliveIntervalMs}`);
-  console.log(`   timeoutMs              = ${config.timeoutMs}`);
+  log('info', 'server.started', {
+    port: PORT,
+    streamConnectTimeoutMs: config.streamConnectTimeoutMs,
+    keepaliveIntervalMs: config.keepaliveIntervalMs,
+    timeoutMs: config.timeoutMs,
+  });
 });

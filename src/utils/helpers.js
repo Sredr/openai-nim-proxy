@@ -1,6 +1,7 @@
 const axios = require('axios');
 const http = require('http');
 const https = require('https');
+const { log, safeErrorMessage } = require('./logger');
 
 // HTTP keep-alive агенти для швидшого з'єднання
 const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 100, timeout: 60000 });
@@ -101,14 +102,14 @@ async function fetchWithRetry(axiosConfig, opts = {}) {
       // ── 429 Rate Limit (поважаємо Retry-After від провайдера) ────────────
       if (status === 429 && attempts429 < max429Retries) {
         attempts429++; retried++; stats.retries++;
-        console.log(`[429] Retry ${attempts429}/${max429Retries} через ${retryAfterMs}ms`);
+        log('warn', 'upstream.retry', { requestId: opts.requestId ?? null, status: 429, attempt: attempts429, maxAttempts: max429Retries, waitMs: retryAfterMs });
         await sleep(retryAfterMs);
         continue;
       }
       // ── 5xx Server Error ─────────────────────────────────────────────────
       if (status != null && status >= 500 && attempts5xx < maxRetries) {
         attempts5xx++; retried++; stats.retries++;
-        console.log(`[${status}] Retry ${attempts5xx}/${maxRetries} через ${backoff(attempts5xx)}ms`);
+        log('warn', 'upstream.retry', { requestId: opts.requestId ?? null, status, attempt: attempts5xx, maxAttempts: maxRetries, waitMs: backoff(attempts5xx) });
         await sleep(backoff(attempts5xx));
         continue;
       }
@@ -117,7 +118,7 @@ async function fetchWithRetry(axiosConfig, opts = {}) {
       // тому таймаути і мережеві помилки не ретраїлись ніколи.
       if (status == null && attemptsNet < maxNetworkRetries) {
         attemptsNet++; retried++; stats.retries++;
-        console.log(`[${err.code ?? 'NetworkError'}] Retry ${attemptsNet}/${maxNetworkRetries} через ${backoff(attemptsNet)}ms`);
+        log('warn', 'upstream.retry', { requestId: opts.requestId ?? null, code: err.code ?? 'NetworkError', attempt: attemptsNet, maxAttempts: maxNetworkRetries, waitMs: backoff(attemptsNet) });
         await sleep(backoff(attemptsNet));
         continue;
       }
@@ -307,20 +308,19 @@ function markKeyFailure(providerName, value, status, retryAfterMs = 0) {
   if (status === 401 || status === 403) {
     state.failures++;
     state.disabledUntil = now + config.keyBanMs;
-    console.log(`[Keys] ⛔ ${providerName}: ключ ${maskKey(value)} вимкнено на ${Math.round(config.keyBanMs / 1000)}с (HTTP ${status})`);
+    log('warn', 'key.disabled', { provider: providerName, key: maskKey(value), durationMs: config.keyBanMs, status });
     return 'disabled';
   }
 
   if (status === 429) {
-    const after = retryAfterMs > 0 ? `, Retry-After ${Math.round(retryAfterMs / 1000)}с` : '';
-    console.log(`[Keys] ⏳ ${providerName}: ключ ${maskKey(value)} отримав 429${after} — ключ не блокуємо, пробуємо наступний`);
+    log('warn', 'key.rate_limited', { provider: providerName, key: maskKey(value), retryAfterMs });
     return 'rate-limited';
   }
 
   // 5xx (500, 502, 503...) — transient, той самий ключ може спрацювати на спробі з іншим запитом.
   // Повертаємо 'rate-limited' щоб роут крутив ключі в колі (rounds).
   if (status != null && status >= 500) {
-    console.log(`[Keys] 🔁 ${providerName}: ключ ${maskKey(value)} отримав ${status} — transient, пробуємо наступний ключ`);
+    log('warn', 'key.transient_failure', { provider: providerName, key: maskKey(value), status });
     return 'rate-limited';
   }
 
@@ -368,7 +368,7 @@ function classifyError(err) {
   return code ?? 'Unknown Error';
 }
 
-function handleError(err, res, providerName) {
+function handleError(err, res, providerName, context = {}) {
   const status = err.response?.status ?? 500;
   const rawData = err.response?.data;
   const errClass = classifyError(err);
@@ -381,7 +381,18 @@ function handleError(err, res, providerName) {
   // Фінальний результат запиту — рахуємо і 429, і 5xx, і таймаути (раніше
   // рахувались тільки 4xx≠429, тому дашборд показував нулі).
   const kind = registerOutcome(err, providerName);
-  console.error(`[${errClass}${kind ? ` | ${kind}` : ''}]`, rawData !== undefined ? safeStringify(rawData) : `"${err.message}"`);
+  const upstreamError = rawData?.error ?? rawData ?? {};
+  log('error', 'request.failed', {
+    requestId: context.requestId ?? null,
+    provider: providerName,
+    status,
+    totalMs: context.totalMs ?? null,
+    errorClass: errClass,
+    errorKind: kind,
+    message: safeErrorMessage(upstreamError.message ?? message),
+    param: upstreamError.param ?? null,
+    type: upstreamError.type ?? null,
+  });
   if (res && !res.headersSent) res.status(status).json({ error: { message, code: status } });
 }
 

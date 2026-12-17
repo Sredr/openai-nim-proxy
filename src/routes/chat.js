@@ -9,6 +9,48 @@ try {
 }
 const adapters = require('../adapters');
 const { getKeyCandidates, markKeySuccess, markKeyFailure, fetchWithRetry, handleError, trackEndpoint, trackProvider, registerOutcome, sendError, stats, config, httpAgent, httpsAgent } = require('../utils/helpers');
+const { randomUUID } = require('crypto');
+const { log, safeErrorMessage } = require('../utils/logger');
+
+function countStreamMetrics(chunk, metrics) {
+  metrics.sseBuffer += chunk.toString('utf8');
+  const events = metrics.sseBuffer.split(/\r?\n\r?\n/);
+  metrics.sseBuffer = events.pop() ?? '';
+  for (const event of events) {
+    for (const line of event.split(/\r?\n/)) {
+      if (!line.startsWith('data: ')) continue;
+      try {
+        const data = JSON.parse(line.slice(6));
+        if (data.usage) {
+          metrics.promptTokens = data.usage.prompt_tokens ?? metrics.promptTokens;
+          metrics.completionTokens = data.usage.completion_tokens ?? metrics.completionTokens;
+          metrics.totalTokens = data.usage.total_tokens ?? metrics.totalTokens;
+        }
+        for (const choice of data.choices ?? []) {
+          const delta = choice.delta ?? {};
+          metrics.outputChars += String(delta.content ?? '').length;
+          metrics.outputChars += String(delta.reasoning_content ?? '').length;
+          for (const tool of delta.tool_calls ?? []) metrics.outputChars += String(tool.function?.arguments ?? '').length;
+        }
+      } catch { /* Ignore malformed or non-JSON SSE events. */ }
+    }
+  }
+}
+
+function estimatedTokens(chars) { return Math.ceil(chars / 4); }
+
+function outputCharacterCount(data) {
+  let chars = 0;
+  for (const choice of data?.choices ?? []) {
+    const message = choice.message ?? {};
+    for (const value of [message.content, message.reasoning_content]) {
+      if (typeof value === 'string') chars += value.length;
+      else if (Array.isArray(value)) chars += value.reduce((sum, part) => sum + String(part.text ?? '').length, 0);
+    }
+    for (const tool of message.tool_calls ?? []) chars += String(tool.function?.arguments ?? '').length;
+  }
+  return chars;
+}
 
 function resolveModelChain(modelName, visited = new Set()) {
   if (visited.has(modelName)) return [];
@@ -116,6 +158,8 @@ function startKeepalive(res, intervalMs = 20000) {
 }
 
 router.post('/chat/completions', async (req, res) => {
+  const requestId = randomUUID();
+  const requestStartedAt = Date.now();
   stats.total++; trackEndpoint('POST /v1/chat/completions');
   
   // ── Multi-model support: "model1,model2" OR ["model1","model2"] OR single ──
@@ -135,6 +179,7 @@ router.post('/chat/completions', async (req, res) => {
   }
 
   const isStream = req.body.stream === true;
+  log('info', 'request.start', { requestId, method: 'POST', path: '/v1/chat/completions', models: requestedModels, stream: isStream });
 
   let lastError = null;
 
@@ -154,6 +199,7 @@ router.post('/chat/completions', async (req, res) => {
 
   for (const actualModelPath of modelChain) {
     let keepaliveTimer = null;
+    let requestBody = null;
 
     try {
       let providerName = 'nvidia'; 
@@ -182,15 +228,16 @@ router.post('/chat/completions', async (req, res) => {
       const candidates = getKeyCandidates(req, providerName).slice(0, maxKeys);
 
       if (candidates.length === 0) { 
-        console.warn(`[Router] ⚠️ Ключ відсутній для ${providerName}. Повертаю 401.`); 
+        log('warn', 'request.rejected', { requestId, provider: providerName, status: 401, reason: 'api_key_missing' });
+        log('info', 'request.end', { requestId, status: 'error', totalMs: Date.now() - requestStartedAt });
         return sendError(res, 401, `API ключ для ${providerName} не знайдено`, providerName);
       }
       
       trackProvider(providerName);
-      console.log(`[Router] ➡️ Направляю на: ${providerName} | Модель: ${pureModelName} | stream=${isStream} | ключів у черзі: ${candidates.length}`);
+      log('info', 'request.route', { requestId, provider: providerName, model: pureModelName, stream: isStream, availableKeys: candidates.length });
 
       const adapter = adapters[provider.type] || adapters.openai;
-      const requestBody = adapter.formatReq(req.body, pureModelName);
+      requestBody = adapter.formatReq(req.body, pureModelName);
 
       if (config.enableThinking && providerName === 'nvidia') {
         requestBody.extra_body = { chat_template_kwargs: { thinking: true } };
@@ -259,11 +306,11 @@ router.post('/chat/completions', async (req, res) => {
 
           // Перевірка дедлайну ТІЛЬКИ для 429 з Retry-After.
           if (hasRetryAfter && Date.now() + waitMs > retryDeadline) {
-            console.log(`[Router] ⏱ Бюджет очікування на 429 вичерпано — припиняю круги на ${pureModelName}`);
+            log('warn', 'retry.budget_exhausted', { requestId, model: pureModelName, rounds: round, waitBudgetMs: config.retry429MaxWaitMs });
             break;
           }
 
-          console.log(`[Router] ⏳ Круг ${round + 1}/${rounds} (ключів: ${candidates.length}) — пауза ${waitMs}ms`);
+          log('info', 'retry.round_wait', { requestId, model: pureModelName, round: round + 1, maxRounds: rounds, waitMs, candidateKeys: candidates.length });
           await new Promise(r => setTimeout(r, waitMs));
           if (abortController.signal.aborted) break;
         }
@@ -282,7 +329,7 @@ router.post('/chat/completions', async (req, res) => {
               ? (trimmed === 'nvapi-' || trimmed.endsWith('-') || trimmed.length < 10)
               : (trimmed === '' || trimmed.length < 5); // для інших провайдерів — лише порожній або надто короткий
             if (isInvalid) {
-              console.warn(`[Router] ⚠️ Ключ для ${providerName} виглядає невалідним — пробую наступний`);
+              log('warn', 'key.rejected_locally', { requestId, provider: providerName, reason: 'invalid_format' });
               markKeyFailure(providerName, apiKey, 401);
               keyError = Object.assign(new Error(`Невірний API ключ для ${providerName}`), { response: { status: 401 } });
               continue;
@@ -315,7 +362,7 @@ router.post('/chat/completions', async (req, res) => {
               httpAgent,
               httpsAgent,
               signal: abortController.signal,
-            }, { providerName, max429Retries: 0, maxRetries: 0 });
+            }, { providerName, requestId, max429Retries: 0, maxRetries: 0 });
 
             if (attemptsMade > 1) stats.retriedOk++;
             markKeySuccess(providerName, apiKey);
@@ -335,7 +382,7 @@ router.post('/chat/completions', async (req, res) => {
 
             // 429 (rate-limited) або 401/403 (disabled) → наступний ключ без паузи
             keyError = err;
-            console.warn(`[Router] 🔑 ${providerName}: ключ відхилено (HTTP ${status ?? err.code}) → ${verdict}, беру наступний ключ`);
+            log('warn', 'key.rotated', { requestId, provider: providerName, status: status ?? null, code: err.code ?? null, verdict });
           }
         }
 
@@ -348,7 +395,7 @@ router.post('/chat/completions', async (req, res) => {
       }
 
       const ttfb = Date.now() - t0;
-      console.log(`[Router] ✅ Відповідь від: ${actualModelPath} | TTFB: ${ttfb}ms`);
+      log('info', 'upstream.connected', { requestId, provider: providerName, model: actualModelPath, ttfbMs: ttfb, attempts: attemptsMade });
 
       if (isStream) {
         setStreamHeaders(res);
@@ -358,10 +405,12 @@ router.post('/chat/completions', async (req, res) => {
 
         let bytesReceived = 0;
         let chunkCount = 0;
+        const streamMetrics = { outputChars: 0, promptTokens: null, completionTokens: null, totalTokens: null, sseBuffer: '' };
         let firstChunkAt = 0;         // ms від початку запиту до першого байта тіла
         let lastChunkAt = t0;
         let maxGapMs = 0;             // найбільша пауза між chunks (де upstream "думав")
         const streamStart = Date.now();
+        log('info', 'stream.start', { requestId, model: actualModelPath, ttfbMs: ttfb });
 
         // Результат стріму фіксуємо РІВНО ОДИН раз: Node може віддати і 'end',
         // і 'error' для одного обірваного потоку — без цього запис мав би
@@ -383,39 +432,39 @@ router.post('/chat/completions', async (req, res) => {
           if (bytesReceived === 0) firstChunkAt = now - t0; // TTFB тіла (після headers)
           bytesReceived += chunk.length;
           chunkCount++;
+          countStreamMetrics(chunk, streamMetrics);
 
           try {
             adapter.parseStream(chunk, res, config);
           } catch (parseErr) {
-            console.error(`[Router] ⚠️ parseStream error:`, parseErr.message);
+            log('error', 'stream.parse_error', { requestId, model: actualModelPath, message: safeErrorMessage(parseErr.message) });
           }
         });
 
         response.data.on('end', () => {
           clearInterval(keepaliveTimer);
           const totalMs = Date.now() - streamStart;
-          const upstreamKBs = totalMs > 0 ? ((bytesReceived / 1024) / (totalMs / 1000)).toFixed(1) : '?';
-          console.log(
-            `[Router] 🏁 ${actualModelPath}`,
-            `| ${(bytesReceived/1024).toFixed(1)}KB в ${chunkCount} chunks за ${totalMs}ms`,
-            `| upstream: ${upstreamKBs} KB/s`,
-            `| TTFB-body: ${firstChunkAt}ms`,
-            `| max-gap: ${maxGapMs}ms`
-          );
+          const completionTokens = streamMetrics.completionTokens ?? estimatedTokens(streamMetrics.outputChars);
+          const totalTokens = streamMetrics.totalTokens;
+          const tokensPerSecond = totalMs > 0 ? Number((completionTokens / (totalMs / 1000)).toFixed(2)) : null;
+          const bytesPerSecond = totalMs > 0 ? Number((bytesReceived / (totalMs / 1000)).toFixed(0)) : null;
           if (!res.writableEnded) {
             if (adapter.flushBuffer) adapter.flushBuffer(res, config);
             res.end();
           }
           // Стрім дочитано до кінця — тільки тепер це справжній успіх
           recordStreamOutcome(null);
+          log('info', 'stream.end', { requestId, status: 'completed', model: actualModelPath, durationMs: totalMs, totalMs: Date.now() - requestStartedAt, ttfbMs: ttfb, firstBodyMs: firstChunkAt || null, chunks: chunkCount, bytes: bytesReceived, bytesPerSecond, promptTokens: streamMetrics.promptTokens, completionTokens, completionTokensSource: streamMetrics.completionTokens == null ? 'estimated_chars_div_4' : 'provider_usage', totalTokens, completionTokensPerSecond: tokensPerSecond, maxChunkGapMs: maxGapMs });
         });
 
         response.data.on('error', (streamErr) => {
           clearInterval(keepaliveTimer);
-          console.error(`[Router] ❌ Помилка стріму від ${actualModelPath}:`, streamErr.message);
+          const durationMs = Date.now() - streamStart;
           // Обірваний посеред стріму потік — це помилка, а не успіх
           // (крім випадку, коли клієнт сам натиснув Stop — тоді це не наша помилка)
           recordStreamOutcome(streamErr);
+          const completionTokens = streamMetrics.completionTokens ?? estimatedTokens(streamMetrics.outputChars);
+          log('error', 'stream.end', { requestId, status: 'error', model: actualModelPath, durationMs, totalMs: Date.now() - requestStartedAt, ttfbMs: ttfb, chunks: chunkCount, bytes: bytesReceived, completionTokens, completionTokensSource: streamMetrics.completionTokens == null ? 'estimated_chars_div_4' : 'provider_usage', error: streamErr.message });
           // Якщо заголовки вже відправлені — не можемо змінити статус.
           // Надсилаємо SSE-error щоб клієнт знав що стрім обірвався.
           if (!res.writableEnded) {
@@ -430,6 +479,7 @@ router.post('/chat/completions', async (req, res) => {
         // Обробка закриття з'єднання клієнтом (наприклад, SillyTavern натиснув Stop)
         req.on('close', () => {
           clearInterval(keepaliveTimer);
+          if (!streamOutcomeRecorded) log('warn', 'client.disconnected', { requestId, model: actualModelPath, elapsedMs: Date.now() - requestStartedAt, chunks: chunkCount, bytes: bytesReceived });
           if (!response.data.destroyed) response.data.destroy();
         });
 
@@ -437,6 +487,11 @@ router.post('/chat/completions', async (req, res) => {
         const finalData = adapter.formatRes(response.data, config);
         res.json(finalData);
         registerOutcome(null, providerName);
+        const usage = finalData?.usage ?? response.data?.usage ?? {};
+        const durationMs = Date.now() - requestStartedAt;
+        const generationMs = Math.max(0, durationMs - ttfb);
+        const completionTokens = usage.completion_tokens ?? estimatedTokens(outputCharacterCount(finalData));
+        log('info', 'request.end', { requestId, status: 'completed', model: actualModelPath, totalMs: durationMs, ttfbMs: ttfb, promptTokens: usage.prompt_tokens ?? null, completionTokens, completionTokensSource: usage.completion_tokens == null ? 'estimated_chars_div_4' : 'provider_usage', totalTokens: usage.total_tokens ?? null, completionTokensPerSecond: generationMs > 0 ? Number((completionTokens / (generationMs / 1000)).toFixed(2)) : null, finishReason: finalData?.choices?.[0]?.finish_reason ?? null });
       }
       return; 
 
@@ -444,15 +499,27 @@ router.post('/chat/completions', async (req, res) => {
       if (keepaliveTimer) clearInterval(keepaliveTimer);
       lastError = error;
       const status = error.response?.status;
+      const upstreamError = error.response?.data?.error ?? error.response?.data ?? {};
+      const messageRoleCounts = (requestBody?.messages ?? []).reduce((counts, message) => {
+        counts[message.role] = (counts[message.role] ?? 0) + 1;
+        return counts;
+      }, {});
+      const requestShape = {
+        model: actualModelPath,
+        stream: isStream,
+        fields: Object.keys(requestBody ?? {}),
+        toolCount: Array.isArray(requestBody?.tools) ? requestBody.tools.length : 0,
+        toolNames: (requestBody?.tools ?? []).map(tool => tool.function?.name).filter(Boolean),
+        messageCount: requestBody?.messages?.length ?? 0,
+        messageRoleCounts,
+        maxTokens: requestBody?.max_tokens ?? null,
+        maxCompletionTokens: requestBody?.max_completion_tokens ?? null,
+      };
+      log('error', 'upstream.error', { requestId, provider: lastProviderName, model: actualModelPath, status: status ?? null, code: error.code ?? null, message: safeErrorMessage(upstreamError.message ?? error.message), param: upstreamError.param ?? null, type: upstreamError.type ?? null, request: requestShape });
       const isTimeout = error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT';
       const isNetwork = error.code === 'ECONNRESET' || error.code === 'ENOTFOUND' || error.code === 'ECONNREFUSED';
 
-      console.warn(
-        `[Router] ❌ Помилка на ${actualModelPath}:`,
-        status ? `HTTP ${status}` : error.code ?? error.message,
-        isTimeout ? '(таймаут з\'єднання)' : '',
-        isNetwork ? '(мережева помилка)' : ''
-      );
+      if (isTimeout || isNetwork) log('warn', 'upstream.transport_error', { requestId, model: actualModelPath, timeout: isTimeout, networkError: isNetwork, code: error.code ?? null });
 
       // 400 — невалідний запит, повторювати на іншій моделі марно.
       // 401 більше НЕ обриває ланцюжок: ключі вже перебрані вище, тож має сенс
@@ -466,11 +533,14 @@ router.post('/chat/completions', async (req, res) => {
   }
   // Клієнт відключився ще до відповіді — нема кому відповідати і нема що рахувати
   if (clientGone) {
-    console.log('[Router] 🚫 Клієнт відключився, результат не зараховуємо');
+    log('info', 'request.end', { requestId, status: 'client_disconnected', totalMs: Date.now() - requestStartedAt });
     return;
   }
 
-  handleError(lastError || new Error("Всі моделі в ланцюжку недоступні"), res, lastProviderName);
+  handleError(lastError || new Error('All models in chain are unavailable'), res, lastProviderName, {
+    requestId,
+    totalMs: Date.now() - requestStartedAt,
+  });
 });
 
 router.sanitizeMessages = sanitizeMessages;
