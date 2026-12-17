@@ -274,18 +274,16 @@ router.post('/chat/completions', async (req, res) => {
       const adapter = adapters[provider.type] || adapters.openai;
       requestBody = adapter.formatReq(req.body, pureModelName);
 
-      // NVIDIA's Qwen NIM schema accepts max_tokens and does not document
-      // OpenAI's stream_options. Cline sends stream_options.include_usage;
-      // keep that field for other models, but omit unsupported Qwen fields.
+      // NVIDIA's Qwen NIM schema does not document stream_options or
+      // reasoning_effort. Cline sends stream_options.include_usage and
+      // reasoning_effort; keep them for other models, but omit them for Qwen.
       if (providerName === 'nvidia' && pureModelName.toLowerCase().startsWith('qwen/')) {
         const removedFields = [];
-        if (requestBody.stream_options !== undefined) {
-          delete requestBody.stream_options;
-          removedFields.push('stream_options');
-        }
-        if (requestBody.max_completion_tokens !== undefined) {
-          delete requestBody.max_completion_tokens;
-          removedFields.push('max_completion_tokens');
+        for (const field of ['stream_options', 'reasoning_effort', 'max_completion_tokens']) {
+          if (requestBody[field] !== undefined) {
+            delete requestBody[field];
+            removedFields.push(field);
+          }
         }
         if (removedFields.length) {
           log('info', 'request.compatibility', { requestId, provider: providerName, model: pureModelName, removedFields });
