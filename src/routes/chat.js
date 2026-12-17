@@ -70,6 +70,23 @@ function outputCharacterCount(data) {
   return chars;
 }
 
+function summarizeRequest(body) {
+  const messageRoleCounts = (body?.messages ?? []).reduce((counts, message) => {
+    counts[message.role] = (counts[message.role] ?? 0) + 1;
+    return counts;
+  }, {});
+  return {
+    fields: Object.keys(body ?? {}),
+    toolCount: Array.isArray(body?.tools) ? body.tools.length : 0,
+    toolNames: (body?.tools ?? []).map(tool => tool.function?.name).filter(Boolean),
+    messageCount: body?.messages?.length ?? 0,
+    messageRoleCounts,
+    maxTokens: body?.max_tokens ?? null,
+    maxCompletionTokens: body?.max_completion_tokens ?? null,
+    streamOptions: body?.stream_options ?? null,
+  };
+}
+
 function resolveModelChain(modelName, visited = new Set()) {
   if (visited.has(modelName)) return [];
   visited.add(modelName);
@@ -256,6 +273,24 @@ router.post('/chat/completions', async (req, res) => {
 
       const adapter = adapters[provider.type] || adapters.openai;
       requestBody = adapter.formatReq(req.body, pureModelName);
+
+      // NVIDIA's Qwen NIM schema accepts max_tokens and does not document
+      // OpenAI's stream_options. Cline sends stream_options.include_usage;
+      // keep that field for other models, but omit unsupported Qwen fields.
+      if (providerName === 'nvidia' && pureModelName.toLowerCase().startsWith('qwen/')) {
+        const removedFields = [];
+        if (requestBody.stream_options !== undefined) {
+          delete requestBody.stream_options;
+          removedFields.push('stream_options');
+        }
+        if (requestBody.max_completion_tokens !== undefined) {
+          delete requestBody.max_completion_tokens;
+          removedFields.push('max_completion_tokens');
+        }
+        if (removedFields.length) {
+          log('info', 'request.compatibility', { requestId, provider: providerName, model: pureModelName, removedFields });
+        }
+      }
 
       if (config.enableThinking && providerName === 'nvidia') {
         requestBody.extra_body = { chat_template_kwargs: { thinking: true } };
@@ -478,7 +513,7 @@ router.post('/chat/completions', async (req, res) => {
           }
           // Стрім дочитано до кінця — тільки тепер це справжній успіх
           recordStreamOutcome(streamFailure);
-          log(streamFailure ? 'error' : 'info', 'stream.end', { requestId, status: streamMetrics.upstreamError ? 'upstream_error' : emptyResponse ? 'empty_response' : 'completed', model: actualModelPath, durationMs: totalMs, totalMs: Date.now() - requestStartedAt, ttfbMs: ttfb, firstBodyMs: firstChunkAt || null, chunks: chunkCount, bytes: bytesReceived, bytesPerSecond, sseEvents: streamMetrics.sseEvents, sawDone: streamMetrics.sawDone, finishReason: streamMetrics.finishReason, outputChars: streamMetrics.outputChars, toolCallCount: streamMetrics.toolCallCount, upstreamError: streamMetrics.upstreamError, promptTokens: streamMetrics.promptTokens, completionTokens, completionTokensSource: streamMetrics.completionTokens == null ? 'estimated_chars_div_4' : 'provider_usage', totalTokens, completionTokensPerSecond: tokensPerSecond, maxChunkGapMs: maxGapMs });
+          log(streamFailure ? 'error' : 'info', 'stream.end', { requestId, status: streamMetrics.upstreamError ? 'upstream_error' : emptyResponse ? 'empty_response' : 'completed', model: actualModelPath, durationMs: totalMs, totalMs: Date.now() - requestStartedAt, ttfbMs: ttfb, firstBodyMs: firstChunkAt || null, chunks: chunkCount, bytes: bytesReceived, bytesPerSecond, sseEvents: streamMetrics.sseEvents, sawDone: streamMetrics.sawDone, finishReason: streamMetrics.finishReason, outputChars: streamMetrics.outputChars, toolCallCount: streamMetrics.toolCallCount, upstreamError: streamMetrics.upstreamError, request: summarizeRequest(requestBody), promptTokens: streamMetrics.promptTokens, completionTokens, completionTokensSource: streamMetrics.completionTokens == null ? 'estimated_chars_div_4' : 'provider_usage', totalTokens, completionTokensPerSecond: tokensPerSecond, maxChunkGapMs: maxGapMs });
         });
 
         response.data.on('error', (streamErr) => {
@@ -524,22 +559,7 @@ router.post('/chat/completions', async (req, res) => {
       lastError = error;
       const status = error.response?.status;
       const upstreamError = error.response?.data?.error ?? error.response?.data ?? {};
-      const messageRoleCounts = (requestBody?.messages ?? []).reduce((counts, message) => {
-        counts[message.role] = (counts[message.role] ?? 0) + 1;
-        return counts;
-      }, {});
-      const requestShape = {
-        model: actualModelPath,
-        stream: isStream,
-        fields: Object.keys(requestBody ?? {}),
-        toolCount: Array.isArray(requestBody?.tools) ? requestBody.tools.length : 0,
-        toolNames: (requestBody?.tools ?? []).map(tool => tool.function?.name).filter(Boolean),
-        messageCount: requestBody?.messages?.length ?? 0,
-        messageRoleCounts,
-        maxTokens: requestBody?.max_tokens ?? null,
-        maxCompletionTokens: requestBody?.max_completion_tokens ?? null,
-      };
-      log('error', 'upstream.error', { requestId, provider: lastProviderName, model: actualModelPath, status: status ?? null, code: error.code ?? null, message: safeErrorMessage(upstreamError.message ?? error.message), param: upstreamError.param ?? null, type: upstreamError.type ?? null, request: requestShape });
+      log('error', 'upstream.error', { requestId, provider: lastProviderName, model: actualModelPath, status: status ?? null, code: error.code ?? null, message: safeErrorMessage(upstreamError.message ?? error.message), param: upstreamError.param ?? null, type: upstreamError.type ?? null, request: { ...summarizeRequest(requestBody), model: actualModelPath, stream: isStream } });
       const isTimeout = error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT';
       const isNetwork = error.code === 'ECONNRESET' || error.code === 'ENOTFOUND' || error.code === 'ECONNREFUSED';
 
