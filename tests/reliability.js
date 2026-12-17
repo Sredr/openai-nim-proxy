@@ -49,15 +49,17 @@ function startServer(env) {
     proc.stdout.on('data', d => { output += d.toString(); });
     proc.stderr.on('data', d => { output += d.toString(); });
 
+    let startupTimeout;
     const poll = setInterval(() => {
-      if (output.includes(`порту ${TEST_PORT}`)) {
+      if (output.includes('\"event\":\"server.started\"')) {
         clearInterval(poll);
+        clearTimeout(startupTimeout);
         console.log('[Test] Proxy ready.\n');
         resolve(proc);
       }
     }, 150);
 
-    setTimeout(() => {
+    startupTimeout = setTimeout(() => {
       clearInterval(poll);
       proc.kill();
       reject(new Error('Проксі не стартував за 10с. Вивід:\n' + output.slice(-600)));

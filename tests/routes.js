@@ -1,5 +1,6 @@
 const { spawn } = require('child_process');
 const http = require('http');
+const { startFakeUpstream } = require('./fake-upstream');
 
 const TEST_PORT = 3001;
 const BASE_URL = `http://localhost:${TEST_PORT}`;
@@ -28,11 +29,11 @@ function request(method, path, body, headers) {
   });
 }
 
-function startServer() {
+function startServer(upstreamBase) {
   return new Promise((resolve, reject) => {
     console.log('[Test] Starting server...');
     const serverProcess = spawn(process.execPath, ['server.js'], {
-      env: { ...process.env, PORT: TEST_PORT },
+      env: { ...process.env, PORT: TEST_PORT, TEST_UPSTREAM_BASE: upstreamBase },
       cwd: process.cwd(),
     });
 
@@ -48,16 +49,18 @@ function startServer() {
     });
 
     // Чекаємо, поки сервер почне слухати
+    let startupTimeout;
     const checkInterval = setInterval(() => {
-      if (stdout.includes(`порту ${TEST_PORT}`) || stdout.includes(`port ${TEST_PORT}`) || stderr.includes(`порту ${TEST_PORT}`)) {
+      if (stdout.includes('\"event\":\"server.started\"')) {
         clearInterval(checkInterval);
+        clearTimeout(startupTimeout);
         console.log('[Test] Server started.');
         resolve(serverProcess);
       }
     }, 200);
 
     // Таймаут 10 секунд
-    setTimeout(() => {
+    startupTimeout = setTimeout(() => {
       clearInterval(checkInterval);
       serverProcess.kill();
       reject(new Error('Server failed to start within 10s'));
@@ -66,11 +69,13 @@ function startServer() {
 }
 
 async function runTests() {
+  const upstream = await startFakeUpstream({ defaultScript: [404] });
   let serverProcess;
   try {
-    serverProcess = await startServer();
+    serverProcess = await startServer(upstream.baseUrl);
   } catch (e) {
     console.error('[Test] Failed to start server:', e.message);
+    await upstream.close();
     process.exit(1);
   }
 
@@ -121,6 +126,7 @@ async function runTests() {
 
   console.log('[Test] Stopping server...');
   serverProcess.kill();
+  await upstream.close();
   if (passed !== tests.length) process.exit(1);
 }
 
