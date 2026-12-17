@@ -20,7 +20,21 @@ function countStreamMetrics(chunk, metrics) {
     for (const line of event.split(/\r?\n/)) {
       if (!line.startsWith('data: ')) continue;
       try {
-        const data = JSON.parse(line.slice(6));
+        const rawData = line.slice(6).trim();
+        metrics.sseEvents++;
+        if (rawData === '[DONE]') {
+          metrics.sawDone = true;
+          continue;
+        }
+        const data = JSON.parse(rawData);
+        if (data.error) {
+          const error = data.error;
+          metrics.upstreamError = {
+            message: safeErrorMessage(error.message ?? error),
+            code: error.code ?? null,
+            type: error.type ?? null,
+          };
+        }
         if (data.usage) {
           metrics.promptTokens = data.usage.prompt_tokens ?? metrics.promptTokens;
           metrics.completionTokens = data.usage.completion_tokens ?? metrics.completionTokens;
@@ -28,9 +42,13 @@ function countStreamMetrics(chunk, metrics) {
         }
         for (const choice of data.choices ?? []) {
           const delta = choice.delta ?? {};
+          if (choice.finish_reason != null) metrics.finishReason = choice.finish_reason;
           metrics.outputChars += String(delta.content ?? '').length;
           metrics.outputChars += String(delta.reasoning_content ?? '').length;
-          for (const tool of delta.tool_calls ?? []) metrics.outputChars += String(tool.function?.arguments ?? '').length;
+          for (const tool of delta.tool_calls ?? []) {
+            metrics.toolCallCount++;
+            metrics.outputChars += String(tool.function?.arguments ?? '').length;
+          }
         }
       } catch { /* Ignore malformed or non-JSON SSE events. */ }
     }
@@ -405,7 +423,7 @@ router.post('/chat/completions', async (req, res) => {
 
         let bytesReceived = 0;
         let chunkCount = 0;
-        const streamMetrics = { outputChars: 0, promptTokens: null, completionTokens: null, totalTokens: null, sseBuffer: '' };
+        const streamMetrics = { outputChars: 0, promptTokens: null, completionTokens: null, totalTokens: null, toolCallCount: 0, sseEvents: 0, sawDone: false, finishReason: null, upstreamError: null, sseBuffer: '' };
         let firstChunkAt = 0;         // ms від початку запиту до першого байта тіла
         let lastChunkAt = t0;
         let maxGapMs = 0;             // найбільша пауза між chunks (де upstream "думав")
@@ -448,13 +466,19 @@ router.post('/chat/completions', async (req, res) => {
           const totalTokens = streamMetrics.totalTokens;
           const tokensPerSecond = totalMs > 0 ? Number((completionTokens / (totalMs / 1000)).toFixed(2)) : null;
           const bytesPerSecond = totalMs > 0 ? Number((bytesReceived / (totalMs / 1000)).toFixed(0)) : null;
+          const emptyResponse = streamMetrics.outputChars === 0 && streamMetrics.toolCallCount === 0 && completionTokens === 0;
+          const streamFailure = streamMetrics.upstreamError
+            ? Object.assign(new Error(streamMetrics.upstreamError.message), { response: { status: 502 } })
+            : emptyResponse
+              ? Object.assign(new Error('Upstream completed the stream without text or tool calls'), { response: { status: 502 } })
+              : null;
           if (!res.writableEnded) {
             if (adapter.flushBuffer) adapter.flushBuffer(res, config);
             res.end();
           }
           // Стрім дочитано до кінця — тільки тепер це справжній успіх
-          recordStreamOutcome(null);
-          log('info', 'stream.end', { requestId, status: 'completed', model: actualModelPath, durationMs: totalMs, totalMs: Date.now() - requestStartedAt, ttfbMs: ttfb, firstBodyMs: firstChunkAt || null, chunks: chunkCount, bytes: bytesReceived, bytesPerSecond, promptTokens: streamMetrics.promptTokens, completionTokens, completionTokensSource: streamMetrics.completionTokens == null ? 'estimated_chars_div_4' : 'provider_usage', totalTokens, completionTokensPerSecond: tokensPerSecond, maxChunkGapMs: maxGapMs });
+          recordStreamOutcome(streamFailure);
+          log(streamFailure ? 'error' : 'info', 'stream.end', { requestId, status: streamMetrics.upstreamError ? 'upstream_error' : emptyResponse ? 'empty_response' : 'completed', model: actualModelPath, durationMs: totalMs, totalMs: Date.now() - requestStartedAt, ttfbMs: ttfb, firstBodyMs: firstChunkAt || null, chunks: chunkCount, bytes: bytesReceived, bytesPerSecond, sseEvents: streamMetrics.sseEvents, sawDone: streamMetrics.sawDone, finishReason: streamMetrics.finishReason, outputChars: streamMetrics.outputChars, toolCallCount: streamMetrics.toolCallCount, upstreamError: streamMetrics.upstreamError, promptTokens: streamMetrics.promptTokens, completionTokens, completionTokensSource: streamMetrics.completionTokens == null ? 'estimated_chars_div_4' : 'provider_usage', totalTokens, completionTokensPerSecond: tokensPerSecond, maxChunkGapMs: maxGapMs });
         });
 
         response.data.on('error', (streamErr) => {
